@@ -28,7 +28,8 @@ import java.util.*;
  *   <li>Status SENT / DELIVERED / READ / FAILED from the old report (status, else message_status) found by wamid; without
  *       one, from the recipient state. delivered_at / read_at / failed_at = old report updated_at.</li>
  *   <li>At the end, conversations created by the migration get their last-message times / session counts moved forward
- *       from all their messages.</li>
+ *       from all their messages; conversations that already existed get their last-message fields by the live rules
+ *       ({@link ExistingConversationSummary}).</li>
  * </ul>
  * Re-runnable: processed recipients have message_id set; a second run finds nothing.
  */
@@ -215,10 +216,18 @@ public class CampaignMessagesStep implements MigrationStep {
                 .map(l -> new Object[]{l.get(0).lng("project_id"), l.get(0).lng("waba_phone_number_id"), l.get(0).lng("contact_id")}).toList();
         String find = "SELECT id, current_session_id, project_id, waba_phone_number_id, contact_id FROM " + sql.tgt("conversations")
                 + " WHERE (project_id, waba_phone_number_id, contact_id) IN (:k)";
-        for (Row c : db.rows(find, Map.of("k", keys)))
+        List<Map<String, ?>> existing = new ArrayList<>();
+        for (Row c : db.rows(find, Map.of("k", keys))) {
             out.put(c.lng("project_id") + ":" + c.lng("waba_phone_number_id") + ":" + c.lng("contact_id"),
                     new long[]{c.lng("id"), c.lng("current_session_id") == null ? 0 : c.lng("current_session_id")});
+            existing.add(Db.vals().with("conversation_id", c.lng("id")).with("project_id", c.lng("project_id"))
+                    .with("session_id", null).with("inserted", 0));
+        }
         sc.matchedExisting += out.size();
+        // existing conversations that get messages here: their summary is refreshed at the end (ExistingConversationSummary).
+        // A row the migration created (inserted = 1) keeps its flag.
+        ctx.insertBatchSafe(sql.mig("mig_conversation"), existing, "ON DUPLICATE KEY UPDATE project_id = project_id",
+                "broadcast_recipients", "conversation_id");
 
         List<Map<String, ?>> convRows = new ArrayList<>();
         for (Map.Entry<String, List<Row>> e : byKey.entrySet()) {
@@ -304,5 +313,6 @@ public class CampaignMessagesStep implements MigrationStep {
         });
         ctx.stats().entity("conversation").refreshed += n[0];
         ctx.stats().entity("conversation_session").refreshed += n[1];
+        ExistingConversationSummary.refresh(ctx);
     }
 }

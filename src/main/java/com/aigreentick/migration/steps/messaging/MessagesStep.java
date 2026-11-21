@@ -21,7 +21,8 @@ import java.util.*;
  *   <li>payload = {"legacy": {payload, response, reactions, contact, method, type, status, template_id}}</li>
  *   <li>created_by: INBOUND -> SYSTEM, bot session -> BOT, agent -> USER(agent), else USER(owner)</li>
  * </ul>
- * Afterwards: last_message_id / preview of conversations created by the migration, contact first/last message times.
+ * Afterwards: last_message_id / preview of conversations created by the migration, contact first/last message times, and
+ * the last-message fields of conversations that already existed ({@link ExistingConversationSummary}).
  */
 @Component
 public class MessagesStep implements MigrationStep {
@@ -92,6 +93,8 @@ public class MessagesStep implements MigrationStep {
                     + "c.first_message_at = CASE WHEN c.first_message_at IS NULL OR c.first_message_at > x.f THEN x.f ELSE c.first_message_at END, "
                     + "c.last_message_at = CASE WHEN c.last_message_at IS NULL OR c.last_message_at < x.l THEN x.l ELSE c.last_message_at END");
         });
+        // conversations that already existed (09d recorded them with inserted = 0): last-message fields by the live rules
+        ExistingConversationSummary.refresh(ctx);
     }
 
     private static String wamid(Row r) { return Text.cut(Text.trimToNull(r.str("message_id")), 150); }
