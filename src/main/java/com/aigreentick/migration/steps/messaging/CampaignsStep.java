@@ -19,6 +19,8 @@ import java.util.*;
  *   <li>never SCHEDULED / READY / RUNNING after migration: schedule in the future -> CANCELLED, else COMPLETED</li>
  *   <li>template_payload = broadcasts.data (valid JSON), else the first element of broadcasts.requests, else {} (WARN)</li>
  *   <li>counters are filled by 09k</li>
+ *   <li>credit_line (doc 70) = the WABA's onboarding_provider: PINNACLE -> PINNACLE, META_DIRECT -> META, else NULL (WARN).
+ *       Written only when the target has the column (messaging V18); otherwise run db/backfill_campaign_credit_line.sql</li>
  * </ul>
  */
 @Component
@@ -35,6 +37,9 @@ public class CampaignsStep implements MigrationStep {
         String since = ctx.props().getHistory().getBroadcastsSince();
         Map<Long, Row> templates = new HashMap<>();
         Map<Long, Long[]> defaultWaba = new HashMap<>();
+        Map<Long, String> providers = new HashMap<>();
+        // broadcast_campaigns.credit_line arrived with messaging V18 (doc 70): write it only when it exists
+        boolean withCreditLine = db.columnExists(sql.tgtSchema(), "broadcast_campaigns", "credit_line");
         LocalDateTime now = StepContext.now();
         StepStats.Entity s = ctx.stats().entity("campaign");
 
@@ -113,6 +118,19 @@ public class CampaignsStep implements MigrationStep {
                         .with("template_name", Text.cut(tpl.str("name"), 200)).with("template_payload", payload)
                         .with("total_recipients", b.lng("total", 0)).with("uuid", UUID.randomUUID().toString()).with("version", 0)
                         .with("waba_account_id", waba).with("waba_phone_number_id", phone);
+                if (withCreditLine) {
+                    Long w = waba;
+                    String provider = providers.computeIfAbsent(w, id -> {
+                        Row r = db.row("SELECT onboarding_provider FROM " + sql.tgt("waba_accounts") + " WHERE id = :w", Map.of("w", id));
+                        return r == null ? "" : Text.firstNonBlank(r.str("onboarding_provider"), "");
+                    });
+                    String creditLine = creditLine(provider);
+                    if (creditLine == null) {
+                        ctx.problems().warn("broadcasts", oldId, "CREDIT_LINE_UNKNOWN",
+                                "WABA " + waba + " provider '" + provider + "' is not PINNACLE or META_DIRECT -> credit_line NULL");
+                    }
+                    v.with("credit_line", creditLine);
+                }
                 if (future) ctx.problems().info("broadcasts", oldId, "FUTURE_CANCELLED", "scheduled for " + scheduled + " -> CANCELLED");
                 ctx.tx().row(ctx, "broadcasts", oldId, () -> {
                     ctx.idMap().put("campaign", oldId, db.insert(sql.tgt("broadcast_campaigns"), v));
@@ -120,5 +138,15 @@ public class CampaignsStep implements MigrationStep {
                 });
             }
         });
+    }
+
+    /** waba_accounts.onboarding_provider -> broadcast_campaigns.credit_line (doc 70); null when it is neither. */
+    static String creditLine(String provider) {
+        if (provider == null) return null;
+        return switch (provider.trim()) {
+            case "PINNACLE" -> "PINNACLE";
+            case "META_DIRECT" -> "META";
+            default -> null;
+        };
     }
 }
